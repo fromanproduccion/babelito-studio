@@ -37,3 +37,40 @@ def test_translator_records_failure_and_falls_back():
     assert t.translate("Hello world", source_lang="en") == "Hello world"
     assert t.failed_count == 1
     assert "network down" in (t.last_error or "")
+
+
+def test_translate_batch_deduplicates_and_preserves_multiline():
+    calls = []
+
+    def fake_batch_backend(text, src, tgt):
+        calls.append(text)
+        return (
+            text.replace("Hello", "Hola")
+            .replace("Line one", "Línea uno")
+            .replace("Line two", "Línea dos")
+            .replace("Goodbye", "Adiós")
+        )
+
+    t = SpanishTranslator(backend_fn=fake_batch_backend)
+    inputs = ["Hello", "Line one\nLine two", "Hello", "Goodbye"]
+    out = t.translate_batch(inputs, source_lang="en")
+
+    assert out == ["Hola", "Línea uno\nLínea dos", "Hola", "Adiós"]
+    # Todo el lote debe resolverse en UNA sola petición HTTP
+    assert len(calls) == 1
+
+
+def test_translate_batch_falls_back_on_count_mismatch():
+    calls = []
+
+    def flaky_backend(text, src, tgt):
+        calls.append(text)
+        if "7719" in text:
+            # Simula un backend que rompe el separador
+            return "respuesta única rota"
+        return {"One": "Uno", "Two": "Dos"}[text]
+
+    t = SpanishTranslator(backend_fn=flaky_backend)
+    out = t.translate_batch(["One", "Two"], source_lang="en")
+    assert out == ["Uno", "Dos"]
+    assert len(calls) == 3  # 1 lote fallido + 2 individuales paralelos

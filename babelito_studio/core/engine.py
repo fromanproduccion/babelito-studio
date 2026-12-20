@@ -1,8 +1,10 @@
-"""Motor de transcripción local (Whisper) y traducción automática al español."""
+"""Motor de transcripción local (Whisper optimizado) y traducción en lotes al español."""
 
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Callable, List, Optional, Tuple
 
 from babelito_studio.core.exporters import default_srt_path, export_srt
@@ -20,6 +22,8 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, str], None]
 SegmentCallback = Callable[[SubtitleSegment], None]
 CancelCheck = Callable[[], bool]
+
+_TRANSLATE_MICRO_BATCH = 16
 
 
 def resolve_device_and_compute(device: str = "auto", compute_type: str = "auto") -> Tuple[str, str]:
@@ -41,12 +45,18 @@ def resolve_device_and_compute(device: str = "auto", compute_type: str = "auto")
 
 
 class TranscriptionEngine:
-    """Orquesta la extracción de audio, Whisper local y traducción al español."""
+    """Orquesta extracción de audio, Whisper rápido (multi-hilo / BatchedInferencePipeline) y traducción en lotes."""
 
     def __init__(self, translator: Optional[SpanishTranslator] = None) -> None:
         self._model = None
+        self._batched_pipeline = None
+        self._device: str = "cpu"
         self._loaded_model_size: Optional[str] = None
         self._translator = translator or SpanishTranslator(target="es")
+
+    @property
+    def translator(self) -> SpanishTranslator:
+        return self._translator
 
     def _ensure_model(
         self,
@@ -59,14 +69,71 @@ class TranscriptionEngine:
             return
 
         if on_progress:
-            on_progress(5.0, f"Cargando modelo Whisper '{model_size}' (la primera vez se descarga)...")
+            on_progress(5.0, f"Cargando modelo Whisper '{model_size}' (optimizado multi-hilo)...")
 
         from faster_whisper import WhisperModel
 
         dev, comp = resolve_device_and_compute(device, compute_type)
-        logger.info("Cargando faster-whisper model=%s device=%s compute=%s", model_size, dev, comp)
-        self._model = WhisperModel(model_size, device=dev, compute_type=comp)
+        cpu_threads = max(1, os.cpu_count() or 4)
+        logger.info(
+            "Cargando faster-whisper model=%s device=%s compute=%s cpu_threads=%d",
+            model_size,
+            dev,
+            comp,
+            cpu_threads,
+        )
+        self._model = WhisperModel(
+            model_size,
+            device=dev,
+            compute_type=comp,
+            cpu_threads=cpu_threads if dev == "cpu" else 0,
+            num_workers=2 if dev == "cpu" else 1,
+        )
+        self._device = dev
         self._loaded_model_size = model_size
+        self._batched_pipeline = None
+
+        # Usar BatchedInferencePipeline de faster-whisper >= 1.1 para 2x-4x más velocidad sin perder calidad
+        try:
+            from faster_whisper import BatchedInferencePipeline
+
+            self._batched_pipeline = BatchedInferencePipeline(model=self._model)
+            logger.info("BatchedInferencePipeline habilitado (%s).", dev)
+        except Exception as exc:
+            logger.debug("BatchedInferencePipeline no disponible, usando modo estándar rápido: %s", exc)
+            self._batched_pipeline = None
+
+    def _run_whisper(self, audio, lang_arg: Optional[str]):
+        vad_params = {
+            "min_silence_duration_ms": 400,
+            "speech_pad_ms": 200,
+        }
+        if self._batched_pipeline is not None:
+            try:
+                batch_size = 16 if self._device == "cuda" else 8
+                return self._batched_pipeline.transcribe(
+                    audio,
+                    language=lang_arg,
+                    task="transcribe",
+                    beam_size=2,
+                    best_of=2,
+                    batch_size=batch_size,
+                    vad_filter=True,
+                    vad_parameters=vad_params,
+                )
+            except Exception as exc:
+                logger.warning("Fallo BatchedInferencePipeline (%s); usando modo estándar.", exc)
+
+        return self._model.transcribe(
+            audio,
+            language=lang_arg,
+            task="transcribe",
+            beam_size=2,
+            best_of=2,
+            vad_filter=True,
+            vad_parameters=vad_params,
+            condition_on_previous_text=True,
+        )
 
     def run_job(
         self,
@@ -75,6 +142,8 @@ class TranscriptionEngine:
         on_segment: Optional[SegmentCallback] = None,
         is_cancelled: Optional[CancelCheck] = None,
     ) -> JobResult:
+        t0 = time.monotonic()
+
         def check_cancel() -> bool:
             return bool(is_cancelled and is_cancelled())
 
@@ -109,23 +178,41 @@ class TranscriptionEngine:
             if options.source_language in SUPPORTED_LANGUAGES:
                 lang_arg = options.source_language
 
-        emit_progress(10.0, "Transcribiendo audio localmente con Whisper...")
-        segments_iter, info = self._model.transcribe(
-            audio,
-            language=lang_arg,
-            task="transcribe",
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 400,
-                "speech_pad_ms": 200,
-            },
-            condition_on_previous_text=True,
-        )
-
+        emit_progress(10.0, "Transcribiendo audio a alta velocidad con Whisper...")
+        segments_iter, info = self._run_whisper(audio, lang_arg)
         detected_lang = (getattr(info, "language", None) or lang_arg or "auto").lower()
+        need_translate = bool(options.translate_to_spanish and detected_lang != "es")
+
         results: List[SubtitleSegment] = []
+        pending_raw: List[tuple[int, float, float, str]] = []
         idx = 1
+
+        def flush_pending() -> None:
+            if not pending_raw:
+                return
+            originals = [item[3] for item in pending_raw]
+            if need_translate:
+                translated_list = self._translator.translate_batch(
+                    originals,
+                    source_lang=detected_lang,
+                    is_cancelled=check_cancel,
+                )
+            else:
+                translated_list = originals
+
+            for (seg_idx, start_s, end_s, orig_s), es_s in zip(pending_raw, translated_list):
+                seg = SubtitleSegment(
+                    index=seg_idx,
+                    start=start_s,
+                    end=end_s,
+                    text_es=es_s,
+                    text_original=orig_s,
+                    language=detected_lang,
+                )
+                results.append(seg)
+                if on_segment:
+                    on_segment(seg)
+            pending_raw.clear()
 
         for raw_seg in segments_iter:
             if check_cancel():
@@ -135,43 +222,34 @@ class TranscriptionEngine:
             if not orig_text:
                 continue
 
-            if options.translate_to_spanish and detected_lang != "es":
-                es_text = self._translator.translate(orig_text, source_lang=detected_lang)
-            else:
-                es_text = orig_text
-
-            seg = SubtitleSegment(
-                index=idx,
-                start=float(raw_seg.start),
-                end=float(raw_seg.end),
-                text_es=es_text,
-                text_original=orig_text,
-                language=detected_lang,
-            )
-            results.append(seg)
+            pending_raw.append((idx, float(raw_seg.start), float(raw_seg.end), orig_text))
             idx += 1
 
-            if on_segment:
-                on_segment(seg)
+            # Traducir en micro-lotes para combinar streaming en vivo con velocidad máxima
+            if not need_translate or len(pending_raw) >= _TRANSLATE_MICRO_BATCH:
+                flush_pending()
 
             pct = 10.0 + (min(float(raw_seg.end), total_duration) / total_duration) * 86.0
             lang_label = SUPPORTED_LANGUAGES.get(detected_lang, detected_lang)
-            action = "Traduciendo al español" if (options.translate_to_spanish and detected_lang != "es") else "Transcribiendo"
-            emit_progress(pct, f"{action} ({lang_label}) — {len(results)} líneas")
+            action = "Transcribiendo y traduciendo" if need_translate else "Transcribiendo"
+            emit_progress(pct, f"{action} ({lang_label}) — {len(results) + len(pending_raw)} líneas")
+
+        flush_pending()
 
         saved_path = None
         if options.save_srt_alongside and results:
             target = default_srt_path(options.media_path)
             saved_path = export_srt(results, target, bilingual=options.bilingual_export)
 
-        if options.translate_to_spanish and detected_lang != "es" and self._translator.failed_count > 0:
+        elapsed = time.monotonic() - t0
+        if need_translate and self._translator.failed_count > 0:
             emit_progress(
                 100.0,
                 f"Aviso: {self._translator.failed_count} línea(s) no se pudieron traducir "
                 f"({self._translator.last_error or 'sin conexión'}).",
             )
         else:
-            emit_progress(100.0, f"Listo — {len(results)} subtítulos generados en español.")
+            emit_progress(100.0, f"Listo en {elapsed:.1f}s — {len(results)} subtítulos generados.")
         return JobResult(
             media_path=options.media_path,
             detected_language=detected_lang,

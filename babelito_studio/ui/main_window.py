@@ -90,24 +90,37 @@ class DropZoneWidget(QFrame):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.setSpacing(12)
 
-        icon_lbl = QLabel("🎬")
+        icon_lbl = QLabel("✦")
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_lbl.setStyleSheet("font-size: 48px; background: transparent;")
+        icon_lbl.setStyleSheet(
+            "font-size: 46px; color: #7BA4FF; background: transparent;"
+        )
         layout.addWidget(icon_lbl)
 
-        title = QLabel("Arrastrá tu video o audio acá")
+        title = QLabel("Arrastrá tus videos o audios acá")
         title.setObjectName("DropTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
 
-        hint = QLabel("MP4, MKV, MOV, AVI, WEBM, MP3, WAV, M4A — 100% gratuito y local")
+        hint = QLabel("Transcripción Whisper multi-hilo • Traducción en lotes paralelos • 100% local y gratis")
         hint.setObjectName("DropHint")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hint)
 
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        chips_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        for fmt in ("MP4", "MKV", "MOV", "AVI", "WEBM", "MP3", "WAV", "M4A"):
+            chip = QLabel(fmt)
+            chip.setObjectName("FormatChip")
+            chips_row.addWidget(chip)
+        layout.addLayout(chips_row)
+
+        layout.addSpacing(8)
+
         open_btn = QPushButton("Elegir archivo...")
         open_btn.setObjectName("PrimaryButton")
-        open_btn.setFixedWidth(190)
+        open_btn.setFixedWidth(210)
         open_btn.clicked.connect(on_open_clicked)
         layout.addWidget(open_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -182,12 +195,19 @@ class MainWindow(QMainWindow):
         side_layout.setContentsMargins(18, 20, 18, 18)
         side_layout.setSpacing(12)
 
-        # Header
+        # Header 2027
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
         title_lbl = QLabel(__app_name__)
         title_lbl.setObjectName("AppTitle")
-        side_layout.addWidget(title_lbl)
+        hdr_row.addWidget(title_lbl)
+        hdr_row.addStretch(1)
+        turbo_pill = QLabel("⚡ TURBO")
+        turbo_pill.setObjectName("EnginePill")
+        hdr_row.addWidget(turbo_pill)
+        side_layout.addLayout(hdr_row)
 
-        sub_lbl = QLabel("Subtítulos en español • Local y gratuito")
+        sub_lbl = QLabel("Subtítulos en español • Lotes paralelos y local")
         sub_lbl.setObjectName("AppSubtitle")
         side_layout.addWidget(sub_lbl)
 
@@ -376,6 +396,7 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self._table.verticalHeader().setVisible(False)
+        self._table.setAlternatingRowColors(True)
         self._table.setWordWrap(True)
         self._table.setColumnHidden(2, True)
         self._table.itemChanged.connect(self._on_table_item_edited)
@@ -446,7 +467,11 @@ class MainWindow(QMainWindow):
             self._load_media(payload)
 
     def _open_batch_dialog(self, initial_files: Optional[List[Path]] = None) -> None:
-        dialog = BatchEmbeddedDialog(initial_files=initial_files, parent=self)
+        dialog = BatchEmbeddedDialog(
+            initial_files=initial_files,
+            translator=self._engine.translator,
+            parent=self,
+        )
         dialog.exec()
 
     def _choose_file(self) -> None:
@@ -544,6 +569,7 @@ class MainWindow(QMainWindow):
             track=track,
             save_srt_alongside=self._autosave_chk.isChecked(),
             bilingual_export=self._bilingual_chk.isChecked(),
+            translator=self._engine.translator,
             parent=self,
         )
         self._worker.progress.connect(self._on_progress)

@@ -320,7 +320,10 @@ def translate_embedded_track(
     on_segment: Optional[SegmentCallback] = None,
     is_cancelled: Optional[CancelCheck] = None,
 ) -> JobResult:
-    """Extrae una pista de subtítulos integrada y traduce cada línea al español."""
+    """Extrae una pista de subtítulos integrada y traduce en lotes paralelos al español."""
+    import time
+
+    t0 = time.monotonic()
     trans = translator or SpanishTranslator(target="es")
     trans.reset_stats()
 
@@ -342,38 +345,47 @@ def translate_embedded_track(
         emit(100.0, "La pista seleccionada no contiene líneas de texto.")
         return JobResult(media_path=media_path, detected_language=track.language, segments=[])
 
+    if check_cancel():
+        raise RuntimeError("Operación cancelada por el usuario.")
+
     total = len(raw_segments)
+    originals = [seg.text_original for seg in raw_segments]
+
+    if track.language != "es":
+        emit(15.0, f"Traduciendo {total} líneas en lotes paralelos...")
+
+        def _on_chunk(done: int, total_chunks: int) -> None:
+            pct = 15.0 + (done / max(1, total_chunks)) * 78.0
+            emit(pct, f"Traduciendo en lotes ({done}/{total_chunks}) — {total} líneas...")
+
+        translated_texts = trans.translate_batch(
+            originals,
+            source_lang=track.language,
+            on_chunk_done=_on_chunk,
+            is_cancelled=check_cancel,
+        )
+    else:
+        translated_texts = originals
+
     results: List[SubtitleSegment] = []
-
-    for i, seg in enumerate(raw_segments, start=1):
-        if check_cancel():
-            raise RuntimeError("Operación cancelada por el usuario.")
-
-        orig = seg.text_original
-        if track.language != "es":
-            es_text = trans.translate(orig, source_lang=track.language)
-        else:
-            es_text = orig
-
+    for i, (seg, es_text) in enumerate(zip(raw_segments, translated_texts), start=1):
         translated_seg = SubtitleSegment(
             index=i,
             start=seg.start,
             end=seg.end,
             text_es=es_text,
-            text_original=orig,
+            text_original=seg.text_original,
             language=track.language,
         )
         results.append(translated_seg)
         if on_segment:
             on_segment(translated_seg)
 
-        pct = 10.0 + (i / total) * 86.0
-        emit(pct, f"Traduciendo subtítulos integrados ({i}/{total})...")
-
     saved_path = None
     if save_srt_alongside and results:
         saved_path = export_srt(results, default_srt_path(media_path), bilingual=bilingual_export)
 
+    elapsed = time.monotonic() - t0
     if track.language != "es" and trans.failed_count > 0:
         emit(
             100.0,
@@ -381,7 +393,7 @@ def translate_embedded_track(
             f"({trans.last_error or 'sin conexión'}).",
         )
     else:
-        emit(100.0, f"Listo — {len(results)} subtítulos integrados traducidos al español.")
+        emit(100.0, f"Listo en {elapsed:.1f}s — {len(results)} subtítulos traducidos al español.")
 
     return JobResult(
         media_path=media_path,

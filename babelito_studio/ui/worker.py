@@ -60,6 +60,7 @@ class EmbeddedSubtitleWorker(QThread):
         track: EmbeddedSubtitleTrack,
         save_srt_alongside: bool = True,
         bilingual_export: bool = False,
+        translator=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -67,6 +68,7 @@ class EmbeddedSubtitleWorker(QThread):
         self._track = track
         self._save_srt = save_srt_alongside
         self._bilingual = bilingual_export
+        self._translator = translator
         self._cancel_event = threading.Event()
         self.result: Optional[JobResult] = None
 
@@ -80,6 +82,7 @@ class EmbeddedSubtitleWorker(QThread):
                 track=self._track,
                 save_srt_alongside=self._save_srt,
                 bilingual_export=self._bilingual,
+                translator=self._translator,
                 on_progress=lambda pct, msg: self.progress.emit(pct, msg),
                 on_segment=lambda seg: self.segment_ready.emit(seg),
                 is_cancelled=self._cancel_event.is_set,

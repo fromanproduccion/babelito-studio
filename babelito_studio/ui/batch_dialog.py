@@ -57,6 +57,7 @@ class BatchEmbeddedWorker(QThread):
         mux_into_video: bool = False,
         replace_original: bool = False,
         bilingual_export: bool = False,
+        translator=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -66,6 +67,7 @@ class BatchEmbeddedWorker(QThread):
         self._mux_into_video = mux_into_video
         self._replace_original = replace_original
         self._bilingual_export = bilingual_export
+        self._translator = translator
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -96,6 +98,7 @@ class BatchEmbeddedWorker(QThread):
                     track=track,
                     save_srt_alongside=False,
                     bilingual_export=self._bilingual_export,
+                    translator=self._translator,
                     on_progress=lambda pct, msg, r=row: self.overall_progress.emit(
                         int(((r + (pct / 100.0)) / total) * 100),
                         f"[{r + 1}/{total}] {media_path.name} — {msg}",
@@ -172,14 +175,20 @@ class BatchEmbeddedWorker(QThread):
 class BatchEmbeddedDialog(QDialog):
     """Diálogo para procesar muchos videos en lote traduciendo sus subtítulos internos."""
 
-    def __init__(self, initial_files: Optional[List[Path]] = None, parent=None) -> None:
+    def __init__(
+        self,
+        initial_files: Optional[List[Path]] = None,
+        translator=None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Lote — Traducir subtítulos internos de varios videos")
-        self.resize(840, 520)
+        self.resize(860, 560)
         self.setAcceptDrops(True)
 
         self._items: List[tuple[Path, Optional[EmbeddedSubtitleTrack]]] = []
         self._srt_output_dir: Optional[Path] = None
+        self._translator = translator
         self._worker: Optional[BatchEmbeddedWorker] = None
 
         layout = QVBoxLayout(self)
@@ -410,6 +419,7 @@ class BatchEmbeddedDialog(QDialog):
             srt_output_dir=self._srt_output_dir,
             mux_into_video=self._mux_chk.isChecked(),
             replace_original=self._replace_chk.isChecked(),
+            translator=self._translator,
             parent=self,
         )
         self._worker.item_status.connect(self._on_item_status)
