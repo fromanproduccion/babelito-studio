@@ -1,16 +1,19 @@
-"""Traductor rápido al español con lotes POST, separador seguro por línea y caché LRU."""
+"""Traductor rápido al español con clients5 Chrome API, Google GTX, respaldo SSL macOS y caché LRU."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
 from babelito_studio.core.models import TRANSLATOR_LANG_MAP
@@ -18,23 +21,53 @@ from babelito_studio.core.models import TRANSLATOR_LANG_MAP
 logger = logging.getLogger(__name__)
 
 
+def _log_file_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "BabelitoStudio" / "babelito.log"
+    return Path.home() / ".babelito_studio" / "babelito.log"
+
+
+def _append_diag_log(message: str) -> None:
+    try:
+        log_path = _log_file_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except Exception:
+        pass
+
+
 def build_ssl_context() -> ssl.SSLContext:
-    """Crea un contexto SSL confiable usando certifi (evita errores en macOS PyInstaller)."""
+    """Crea un contexto SSL confiable en macOS empaquetado (certifi -> truststore -> sistema)."""
     try:
         import certifi
 
-        return ssl.create_default_context(cafile=certifi.where())
+        ca_file = certifi.where()
+        if ca_file and os.path.exists(ca_file):
+            return ssl.create_default_context(cafile=ca_file)
+    except Exception as exc:
+        _append_diag_log(f"certifi no disponible: {exc}")
+
+    try:
+        import truststore
+
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     except Exception:
-        return ssl.create_default_context()
+        pass
+
+    return ssl.create_default_context()
 
 
 class SpanishTranslator:
     """Traduce texto al español sin API keys usando lotes POST limpios y respaldo automático.
 
     Orden de prioridad:
-      1. Google Translate GTX JSON API (POST sin límite de URL, preserva saltos de línea \\n)
-      2. MyMemory Free Translation API (respaldo confiable)
-      3. deep-translator GoogleTranslator (respaldo terciario)
+      1. Google Translate Chrome Extension API (clients5.google.com — rápido y menos 429)
+      2. Google Translate GTX JSON API (POST)
+      3. Google Translate GTX JSON API (GET, por si un firewall bloquea POST)
+      4. deep-translator GoogleTranslator
+      5. MyMemory Free Translation API (para textos <= 450 caracteres)
     """
 
     def __init__(
@@ -73,8 +106,40 @@ class SpanishTranslator:
         cleaned = source_lang.strip().lower()
         return TRANSLATOR_LANG_MAP.get(cleaned, cleaned or "auto")
 
+    def _google_clients5_translate(self, text: str, source: str, target: str) -> str:
+        url = (
+            "https://clients5.google.com/translate_a/t?"
+            + urllib.parse.urlencode({"client": "dict-chrome-ex", "sl": source, "tl": target})
+        )
+        body = urllib.parse.urlencode({"q": text}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10.0, context=self._ssl_ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        # Formato esperado: ["texto traducido"] o [["texto traducido", "en"]]
+        if isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, str):
+                translated = first.strip()
+            elif isinstance(first, list) and first and isinstance(first[0], str):
+                translated = first[0].strip()
+            else:
+                translated = ""
+            if translated:
+                return translated
+        raise RuntimeError("Respuesta vacía de clients5")
+
     def _google_gtx_translate(self, text: str, source: str, target: str) -> str:
-        # POST evita errores HTTP 414 / truncamiento en lotes grandes y conserva saltos \n
         url = (
             "https://translate.googleapis.com/translate_a/single?"
             + urllib.parse.urlencode({"client": "gtx", "sl": source, "tl": target, "dt": "t"})
@@ -88,7 +153,7 @@ class SpanishTranslator:
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "User-Agent": (
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 ),
             },
         )
@@ -97,18 +162,36 @@ class SpanishTranslator:
         parts = [seg[0] for seg in (data[0] or []) if seg and seg[0]]
         translated = "".join(parts).strip()
         if not translated:
-            raise RuntimeError("Respuesta vacía de Google GTX")
+            raise RuntimeError("Respuesta vacía de Google GTX POST")
+        return translated
+
+    def _google_gtx_get_translate(self, text: str, source: str, target: str) -> str:
+        if len(text) > 1200:
+            raise RuntimeError("Texto demasiado largo para GET")
+        url = (
+            "https://translate.googleapis.com/translate_a/single?"
+            + urllib.parse.urlencode(
+                {"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text}
+            )
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10.0, context=self._ssl_ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = [seg[0] for seg in (data[0] or []) if seg and seg[0]]
+        translated = "".join(parts).strip()
+        if not translated:
+            raise RuntimeError("Respuesta vacía de Google GTX GET")
         return translated
 
     def _mymemory_translate(self, text: str, source: str, target: str) -> str:
         src = "en" if source == "auto" else source
-        if len(text) > 480:
+        if len(text) > 450:
             raise RuntimeError("Texto demasiado largo para MyMemory")
         url = (
             "https://api.mymemory.translated.net/get?"
             + urllib.parse.urlencode({"q": text, "langpair": f"{src}|{target}"})
         )
-        req = urllib.request.Request(url, headers={"User-Agent": "BabelitoStudio/2.0.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "BabelitoStudio/2.0.3"})
         with urllib.request.urlopen(req, timeout=8.0, context=self._ssl_ctx) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if int(payload.get("responseStatus", 0)) != 200:
@@ -131,7 +214,9 @@ class SpanishTranslator:
     def _multi_translate(self, text: str, source: str, target: str) -> str:
         errors: list[str] = []
         for fn in (
+            self._google_clients5_translate,
             self._google_gtx_translate,
+            self._google_gtx_get_translate,
             self._deep_google_translate,
             self._mymemory_translate,
         ):
@@ -141,7 +226,9 @@ class SpanishTranslator:
                     return out
             except Exception as exc:
                 errors.append(f"{fn.__name__}: {exc}")
-        raise RuntimeError(" | ".join(errors))
+        full_err = " | ".join(errors)
+        _append_diag_log(f"ERROR traduciendo ({source}->{target}): {full_err}")
+        raise RuntimeError(full_err)
 
     def _get_cached(self, key: tuple[str, str]) -> Optional[str]:
         with self._lock:
@@ -201,15 +288,9 @@ class SpanishTranslator:
         return cleaned
 
     def _translate_chunk_batched(self, chunk: List[str], src: str) -> List[str]:
-        """Traduce un lote de líneas usando saltos '\\n' planos (preservados fielmente por Google GTX).
-
-        Si alguna vez el conteo de líneas no coincide, divide el lote a la mitad en lugar de
-        saturar el servidor con decenas de peticiones individuales en paralelo.
-        """
         if len(chunk) == 1:
             return [self.translate(chunk[0], source_lang=src)]
 
-        # Aplanar saltos internos dentro de cada subtítulo a un espacio para que cada línea sea 1 cue exacto
         single_line_items = [" ".join(item.splitlines()).strip() for item in chunk]
         joined = "\n".join(single_line_items)
 
@@ -234,7 +315,6 @@ class SpanishTranslator:
         except Exception as exc:
             logger.debug("Fallo en lote de traducción (%s); dividiendo.", exc)
 
-        # División binaria: mucho más rápida y evita disparar HTTP 429
         mid = len(chunk) // 2
         left = self._translate_chunk_batched(chunk[:mid], src)
         right = self._translate_chunk_batched(chunk[mid:], src)
@@ -247,7 +327,6 @@ class SpanishTranslator:
         on_chunk_done: Optional[Callable[[int, int], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> List[str]:
-        """Traduce muchas líneas rápido agrupándolas en lotes POST pequeños y deduplicando."""
         if not texts:
             return []
 
@@ -256,7 +335,6 @@ class SpanishTranslator:
         if src == self.target:
             return cleaned_list
 
-        # 1. Resolver caché y deduplicar líneas repetidas
         results: List[str] = [""] * len(cleaned_list)
         unique_missing: List[str] = []
         seen_missing: set[str] = set()
@@ -271,7 +349,6 @@ class SpanishTranslator:
                 seen_missing.add(item)
                 unique_missing.append(item)
 
-        # 2. Empaquetar en lotes moderados para evitar límites HTTP 429
         if unique_missing:
             chunks: List[List[str]] = []
             current_chunk: List[str] = []

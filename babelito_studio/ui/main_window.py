@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -193,13 +194,12 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # Panel lateral izquierdo (controles estilo MacWhisper)
+        # Panel lateral izquierdo (controles estilo MacWhisper en scroll limpio)
         sidebar = QWidget()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(300)
         side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(18, 20, 18, 18)
-        side_layout.setSpacing(12)
+        side_layout.setContentsMargins(16, 18, 16, 18)
+        side_layout.setSpacing(10)
 
         # Header 2027
         hdr_row = QHBoxLayout()
@@ -358,7 +358,13 @@ class MainWindow(QMainWindow):
         self._status_lbl.setWordWrap(True)
         side_layout.addWidget(self._status_lbl)
 
-        main_layout.addWidget(sidebar)
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.setFixedWidth(320)
+        sidebar_scroll.setWidget(sidebar)
+        main_layout.addWidget(sidebar_scroll)
 
         # Panel derecho (Drop zone o editor de subtítulos)
         right = QWidget()
@@ -693,7 +699,21 @@ class MainWindow(QMainWindow):
         self._last_saved_srt = result.saved_srt_path
         has_segs = len(self._segments) > 0
         self._set_export_enabled(has_segs)
-        if result.saved_srt_path:
+
+        if result.failed_translations > 0:
+            err_detail = result.translation_error or "Error de red o límite del servicio de traducción."
+            self._status_lbl.setText(
+                f"⚠ {result.failed_translations} línea(s) quedaron sin traducir: {err_detail[:80]}"
+            )
+            QMessageBox.warning(
+                self,
+                "Aviso de traducción",
+                f"{result.failed_translations} línea(s) no pudieron traducirse al español y quedaron en su idioma original.\n\n"
+                f"Motivo técnico:\n{err_detail[:400]}\n\n"
+                "Verificá tu conexión a internet o revisá el log en:\n"
+                "~/Library/Logs/BabelitoStudio/babelito.log",
+            )
+        elif result.saved_srt_path:
             self._status_lbl.setText(f"Listo. Guardado en: {result.saved_srt_path.name}")
         else:
             self._status_lbl.setText(f"Listo — {len(self._segments)} subtítulos generados.")

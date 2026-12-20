@@ -104,3 +104,5 @@ class JobResult:
     detected_language: str
     segments: List[SubtitleSegment] = field(default_factory=list)
     saved_srt_path: Optional[Path] = None
+    failed_translations: int = 0
+    translation_error: str = ""

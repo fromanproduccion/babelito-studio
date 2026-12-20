@@ -400,4 +400,6 @@ def translate_embedded_track(
         detected_language=track.language,
         segments=results,
         saved_srt_path=saved_path,
+        failed_translations=trans.failed_count,
+        translation_error=trans.last_error or "",
     )

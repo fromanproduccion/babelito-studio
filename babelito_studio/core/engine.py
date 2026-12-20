@@ -256,4 +256,6 @@ class TranscriptionEngine:
             detected_language=detected_lang,
             segments=results,
             saved_srt_path=saved_path,
+            failed_translations=self._translator.failed_count,
+            translation_error=self._translator.last_error or "",
         )
