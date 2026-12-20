@@ -1,6 +1,6 @@
 ; Instalador de Babelito Studio para Windows (incluye complemento VLC en tiempo real)
 #define MyAppName "Babelito Studio"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "fromanproduccion"
 #define MyAppExeName "Babelito Studio.exe"
 

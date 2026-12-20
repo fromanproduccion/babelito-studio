@@ -54,6 +54,8 @@ from babelito_studio.core.models import (
     TranscriptionOptions,
     WHISPER_MODELS,
 )
+from babelito_studio.core.muxer import mux_subtitle_into_video
+from babelito_studio.ui.batch_dialog import BatchEmbeddedDialog
 from babelito_studio.ui.worker import EmbeddedSubtitleWorker, TranscriptionWorker
 from babelito_studio.vlc.installer import install_vlc_extension
 from babelito_studio.vlc.overlay import YoutubeSubtitleOverlay
@@ -130,8 +132,9 @@ class DropZoneWidget(QFrame):
         urls = event.mimeData().urls()
         if not urls:
             return
-        local_path = Path(urls[0].toLocalFile())
-        self._on_file_dropped(local_path)
+        paths = [Path(u.toLocalFile()) for u in urls if u.toLocalFile()]
+        if paths:
+            self._on_file_dropped(paths if len(paths) > 1 else paths[0])
 
 
 class MainWindow(QMainWindow):
@@ -209,6 +212,10 @@ class MainWindow(QMainWindow):
         open_side_btn = QPushButton("Abrir video o audio...")
         open_side_btn.clicked.connect(self._choose_file)
         fc_layout.addWidget(open_side_btn)
+
+        batch_btn = QPushButton("Lote: varios videos...")
+        batch_btn.clicked.connect(lambda: self._open_batch_dialog())
+        fc_layout.addWidget(batch_btn)
 
         side_layout.addWidget(self._file_card)
 
@@ -395,6 +402,12 @@ class MainWindow(QMainWindow):
         self._btn_export_txt.setEnabled(False)
         export_bar.addWidget(self._btn_export_txt)
 
+        self._btn_embed_video = QPushButton("Integrar en video")
+        self._btn_embed_video.setToolTip("Suma el subtítulo traducido como pista interna del video sin recodificar.")
+        self._btn_embed_video.clicked.connect(self._embed_into_video)
+        self._btn_embed_video.setEnabled(False)
+        export_bar.addWidget(self._btn_embed_video)
+
         export_bar.addStretch(1)
 
         self._btn_copy = QPushButton("Copiar texto")
@@ -420,7 +433,21 @@ class MainWindow(QMainWindow):
         urls = event.mimeData().urls()
         if not urls:
             return
-        self._load_media(Path(urls[0].toLocalFile()))
+        paths = [Path(u.toLocalFile()) for u in urls if u.toLocalFile()]
+        if paths:
+            self._handle_dropped_files(paths if len(paths) > 1 else paths[0])
+
+    def _handle_dropped_files(self, payload) -> None:
+        if isinstance(payload, list) and len(payload) > 1:
+            self._open_batch_dialog(payload)
+        elif isinstance(payload, list) and payload:
+            self._load_media(payload[0])
+        elif isinstance(payload, Path):
+            self._load_media(payload)
+
+    def _open_batch_dialog(self, initial_files: Optional[List[Path]] = None) -> None:
+        dialog = BatchEmbeddedDialog(initial_files=initial_files, parent=self)
+        dialog.exec()
 
     def _choose_file(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
@@ -643,6 +670,7 @@ class MainWindow(QMainWindow):
         self._btn_export_srt.setEnabled(enabled)
         self._btn_export_vtt.setEnabled(enabled)
         self._btn_export_txt.setEnabled(enabled)
+        self._btn_embed_video.setEnabled(enabled)
         self._btn_copy.setEnabled(enabled)
 
     def _toggle_original_column(self, visible: bool) -> None:
@@ -685,6 +713,33 @@ class MainWindow(QMainWindow):
         else:
             export_txt(self._segments, dest, with_timestamps=True, bilingual=bilingual)
         self._status_lbl.setText(f"Exportado: {dest.name}")
+
+    def _embed_into_video(self) -> None:
+        if not self._segments or not self._current_media:
+            return
+        srt_path = default_srt_path(self._current_media)
+        export_srt(self._segments, srt_path, bilingual=self._bilingual_chk.isChecked())
+        self._last_saved_srt = srt_path
+
+        try:
+            out_path = mux_subtitle_into_video(
+                video_path=self._current_media,
+                srt_path=srt_path,
+                replace_original=False,
+            )
+            self._status_lbl.setText(f"Subtítulo integrado en: {out_path.name}")
+            QMessageBox.information(
+                self,
+                __app_name__,
+                f"¡Listo! Se sumó la pista de subtítulos en español al video (sin recodificar):\n\n{out_path}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                __app_name__,
+                f"No se pudo integrar el subtítulo en el video:\n\n{exc}\n\n"
+                f"El archivo .srt quedó guardado igualmente en:\n{srt_path}",
+            )
 
     def _copy_all(self) -> None:
         if not self._segments:
