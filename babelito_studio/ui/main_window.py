@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -51,6 +51,10 @@ from babelito_studio.core.models import (
     WHISPER_MODELS,
 )
 from babelito_studio.ui.worker import TranscriptionWorker
+from babelito_studio.vlc.installer import install_vlc_extension
+from babelito_studio.vlc.overlay import YoutubeSubtitleOverlay
+from babelito_studio.vlc.realtime import RealtimeVlcEngine
+from babelito_studio.vlc.server import VlcBridgeServer
 
 
 def _media_filter_string() -> str:
@@ -127,11 +131,13 @@ class DropZoneWidget(QFrame):
 
 
 class MainWindow(QMainWindow):
+    vlc_started_signal = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{__app_name__} v{__version__} — Subtítulos en español")
-        self.resize(1140, 720)
-        self.setMinimumSize(880, 560)
+        self.resize(1140, 760)
+        self.setMinimumSize(880, 580)
         self.setAcceptDrops(True)
 
         self._engine = TranscriptionEngine()
@@ -141,7 +147,17 @@ class MainWindow(QMainWindow):
         self._updating_table = False
         self._last_saved_srt: Optional[Path] = None
 
+        # Complemento VLC en tiempo real (estilo YouTube)
+        self._vlc_engine = RealtimeVlcEngine()
+        self._vlc_overlay = YoutubeSubtitleOverlay(self._vlc_engine)
+        self._vlc_server = VlcBridgeServer(
+            engine=self._vlc_engine,
+            on_start_callback=self.vlc_started_signal.emit,
+        )
+        self.vlc_started_signal.connect(self._show_vlc_overlay)
+
         self._build_ui()
+        self._start_vlc_bridge()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -229,6 +245,27 @@ class MainWindow(QMainWindow):
         self._bilingual_chk.setChecked(False)
         self._bilingual_chk.toggled.connect(self._toggle_original_column)
         side_layout.addWidget(self._bilingual_chk)
+
+        # Sección VLC en tiempo real (estilo YouTube)
+        vlc_hdr = QLabel("VLC en tiempo real")
+        vlc_hdr.setObjectName("SectionLabel")
+        side_layout.addWidget(vlc_hdr)
+
+        vlc_card = QFrame()
+        vlc_card.setObjectName("Card")
+        vc_layout = QVBoxLayout(vlc_card)
+        vc_layout.setContentsMargins(10, 8, 10, 8)
+        vc_layout.setSpacing(6)
+
+        install_vlc_btn = QPushButton("Instalar complemento VLC")
+        install_vlc_btn.clicked.connect(self._install_vlc_plugin)
+        vc_layout.addWidget(install_vlc_btn)
+
+        overlay_btn = QPushButton("Abrir overlay flotante")
+        overlay_btn.clicked.connect(self._show_vlc_overlay)
+        vc_layout.addWidget(overlay_btn)
+
+        side_layout.addWidget(vlc_card)
 
         side_layout.addStretch(1)
 
@@ -582,8 +619,39 @@ class MainWindow(QMainWindow):
         else:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _start_vlc_bridge(self) -> None:
+        try:
+            self._vlc_server.start()
+        except OSError:
+            # Puerto ocupado (otra instancia ya está escuchando)
+            pass
+
+    def _install_vlc_plugin(self) -> None:
+        try:
+            dest = install_vlc_extension()
+            QMessageBox.information(
+                self,
+                __app_name__,
+                f"¡Complemento instalado en VLC!\n\nRuta: {dest}\n\n"
+                "Reiniciá VLC Player y abrí:\nVer → Babelito Studio",
+            )
+            self._status_lbl.setText("Complemento VLC instalado. Reiniciá VLC → Ver → Babelito Studio.")
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                __app_name__,
+                f"No se pudo instalar el complemento de VLC:\n\n{exc}",
+            )
+
+    def _show_vlc_overlay(self) -> None:
+        self._vlc_overlay.show()
+        self._vlc_overlay.raise_()
+
     def closeEvent(self, event) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(2000)
+        self._vlc_overlay.close()
+        self._vlc_engine.stop_session()
+        self._vlc_server.stop()
         super().closeEvent(event)

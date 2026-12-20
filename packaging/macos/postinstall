@@ -1,7 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Quita el atributo de cuarentena para apps sin notarizar de Apple
+# Determinar el usuario de consola actual (cuando el .pkg corre como root)
+TARGET_USER="${USER:-}"
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    TARGET_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+fi
+
+if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+    USER_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$TARGET_USER")"
+else
+    USER_HOME="$HOME"
+fi
+
+# Instalar automáticamente el complemento Lua en VLC Player
+LUA_SRC="/Applications/Babelito Studio.app/Contents/Resources/vlc_extension/babelito_studio.lua"
+if [ ! -f "$LUA_SRC" ]; then
+    LUA_SRC="/Applications/Babelito Studio.app/Contents/Frameworks/vlc_extension/babelito_studio.lua"
+fi
+
+if [ -f "$LUA_SRC" ] && [ -d "$USER_HOME" ]; then
+    VLC_EXT_DIR="$USER_HOME/Library/Application Support/org.videolan.vlc/lua/extensions"
+    mkdir -p "$VLC_EXT_DIR"
+    cp "$LUA_SRC" "$VLC_EXT_DIR/babelito_studio.lua"
+    if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+        chown -R "$TARGET_USER" "$USER_HOME/Library/Application Support/org.videolan.vlc" 2>/dev/null || true
+    fi
+fi
+
+# Quitar atributo de cuarentena para apps sin notarizar de Apple
 if [ -d "/Applications/Babelito Studio.app" ]; then
     xattr -dr com.apple.quarantine "/Applications/Babelito Studio.app" 2>/dev/null || true
 fi

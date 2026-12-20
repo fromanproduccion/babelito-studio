@@ -82,6 +82,7 @@ class TranscriptionEngine:
             if on_progress:
                 on_progress(max(0.0, min(100.0, pct)), message)
 
+        self._translator.reset_stats()
         emit_progress(2.0, "Preparando audio del video...")
         audio = extract_audio_pcm16k(options.media_path, on_cancel=check_cancel)
         total_duration = len(audio) / float(TARGET_SAMPLE_RATE) if len(audio) else 0.0
@@ -163,7 +164,14 @@ class TranscriptionEngine:
             target = default_srt_path(options.media_path)
             saved_path = export_srt(results, target, bilingual=options.bilingual_export)
 
-        emit_progress(100.0, f"Listo — {len(results)} subtítulos generados en español.")
+        if options.translate_to_spanish and detected_lang != "es" and self._translator.failed_count > 0:
+            emit_progress(
+                100.0,
+                f"Aviso: {self._translator.failed_count} línea(s) no se pudieron traducir "
+                f"({self._translator.last_error or 'sin conexión'}).",
+            )
+        else:
+            emit_progress(100.0, f"Listo — {len(results)} subtítulos generados en español.")
         return JobResult(
             media_path=options.media_path,
             detected_language=detected_lang,

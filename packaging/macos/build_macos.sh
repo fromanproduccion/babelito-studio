@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${APP_VERSION:-1.0.0}"
+VERSION="${APP_VERSION:-1.1.0}"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
     ARCH_LABEL="arm64"
@@ -21,6 +21,8 @@ mkdir -p pkg_root/Applications pkg_scripts dmg_root
 pyinstaller --noconfirm --clean --windowed \
     --name "Babelito Studio" \
     --osx-bundle-identifier "com.fromanproduccion.babelitostudio" \
+    --add-data "vlc_extension/babelito_studio.lua:vlc_extension" \
+    --collect-all certifi \
     --collect-all faster_whisper \
     --collect-all ctranslate2 \
     --collect-all tokenizers \
@@ -29,10 +31,14 @@ pyinstaller --noconfirm --clean --windowed \
     --collect-all deep_translator \
     babelito_studio/main.py
 
+# Asegurar copia accesible del complemento VLC en Contents/Resources
+mkdir -p "dist/Babelito Studio.app/Contents/Resources/vlc_extension"
+cp "vlc_extension/babelito_studio.lua" "dist/Babelito Studio.app/Contents/Resources/vlc_extension/babelito_studio.lua"
+
 # Firma ad-hoc (necesaria en Apple Silicon para evitar error de app dañada)
 codesign --force --deep --sign - "dist/Babelito Studio.app"
 
-# 1. Instalador nativo .pkg
+# 1. Instalador nativo .pkg (incluye instalación automática del complemento VLC)
 cp -R "dist/Babelito Studio.app" "pkg_root/Applications/Babelito Studio.app"
 cp "$SCRIPT_DIR/postinstall" "pkg_scripts/postinstall"
 chmod +x "pkg_scripts/postinstall"

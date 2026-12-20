@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "babelito-studio"
-version = "1.0.0"
-description = "Generador gratuito de subtítulos en español estilo MacWhisper (local, sin API keys)"
+version = "1.1.0"
+description = "Generador gratuito de subtítulos en español estilo MacWhisper + complemento VLC en tiempo real"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = [
     "PySide6>=6.6.0",
     "faster-whisper>=1.0.3",
     "deep-translator>=1.11.4",
+    "certifi>=2024.0.0",
     "numpy>=1.24.0",
     "av>=12.0.0",
 ]

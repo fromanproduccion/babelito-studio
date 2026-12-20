@@ -1,6 +1,6 @@
-; Instalador de Babelito Studio para Windows (sin necesidad de Python ni ffmpeg)
+; Instalador de Babelito Studio para Windows (incluye complemento VLC en tiempo real)
 #define MyAppName "Babelito Studio"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "fromanproduccion"
 #define MyAppExeName "Babelito Studio.exe"
 
@@ -24,6 +24,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [Files]
 Source: "..\dist\Babelito Studio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\vlc_extension\babelito_studio.lua"; DestDir: "{userappdata}\vlc\lua\extensions"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
