@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from pathlib import Path
 from typing import List, Optional
@@ -28,7 +29,7 @@ from babelito_studio.core.embedded_subs import (
     probe_embedded_subtitles,
     translate_embedded_track,
 )
-from babelito_studio.core.exporters import default_srt_path
+from babelito_studio.core.exporters import default_srt_path, export_srt
 from babelito_studio.core.media import is_supported_media
 from babelito_studio.core.models import SUPPORTED_MEDIA_EXTENSIONS
 from babelito_studio.core.muxer import mux_subtitle_into_video
@@ -51,6 +52,8 @@ class BatchEmbeddedWorker(QThread):
     def __init__(
         self,
         items: List[tuple[Path, Optional[EmbeddedSubtitleTrack]]],
+        save_srt_separate: bool = True,
+        srt_output_dir: Optional[Path] = None,
         mux_into_video: bool = False,
         replace_original: bool = False,
         bilingual_export: bool = False,
@@ -58,6 +61,8 @@ class BatchEmbeddedWorker(QThread):
     ) -> None:
         super().__init__(parent)
         self._items = items
+        self._save_srt_separate = save_srt_separate
+        self._srt_output_dir = srt_output_dir
         self._mux_into_video = mux_into_video
         self._replace_original = replace_original
         self._bilingual_export = bilingual_export
@@ -83,12 +88,13 @@ class BatchEmbeddedWorker(QThread):
                 self.overall_progress.emit(int(((row + 1) / total) * 100), f"Omitido: {media_path.name}")
                 continue
 
+            tmp_srt: Optional[Path] = None
             try:
                 self.item_status.emit(row, "Extrayendo y traduciendo...")
                 res = translate_embedded_track(
                     media_path=media_path,
                     track=track,
-                    save_srt_alongside=True,
+                    save_srt_alongside=False,
                     bilingual_export=self._bilingual_export,
                     on_progress=lambda pct, msg, r=row: self.overall_progress.emit(
                         int(((r + (pct / 100.0)) / total) * 100),
@@ -97,22 +103,52 @@ class BatchEmbeddedWorker(QThread):
                     is_cancelled=self._cancel_event.is_set,
                 )
 
-                srt_path = res.saved_srt_path or default_srt_path(media_path)
                 if not res.segments:
                     self.item_status.emit(row, "Sin texto extraíble")
                     skipped_count += 1
                     continue
 
-                if self._mux_into_video and srt_path.exists():
+                saved_srt_path: Optional[Path] = None
+                if self._save_srt_separate:
+                    if self._srt_output_dir is not None:
+                        target_srt = self._srt_output_dir / f"{media_path.stem}.es.srt"
+                    else:
+                        target_srt = default_srt_path(media_path)
+                    saved_srt_path = export_srt(
+                        res.segments,
+                        target_srt,
+                        bilingual=self._bilingual_export,
+                    )
+
+                mux_srt_path = saved_srt_path
+                out_video: Optional[Path] = None
+                if self._mux_into_video:
+                    if mux_srt_path is None:
+                        fd, tmp_name = tempfile.mkstemp(prefix=".babelito_sub_", suffix=".srt")
+                        import os
+
+                        os.close(fd)
+                        tmp_srt = Path(tmp_name)
+                        mux_srt_path = export_srt(
+                            res.segments,
+                            tmp_srt,
+                            bilingual=self._bilingual_export,
+                        )
                     self.item_status.emit(row, "Integrando subtítulo en video...")
                     out_video = mux_subtitle_into_video(
                         video_path=media_path,
-                        srt_path=srt_path,
+                        srt_path=mux_srt_path,
                         replace_original=self._replace_original,
                     )
-                    self.item_status.emit(row, f"Listo (.es.srt + {out_video.name})")
+
+                if saved_srt_path and out_video:
+                    self.item_status.emit(row, f"Listo ({saved_srt_path.name} + {out_video.name})")
+                elif saved_srt_path:
+                    self.item_status.emit(row, f"Listo ({saved_srt_path.name})")
+                elif out_video:
+                    self.item_status.emit(row, f"Listo (integrado en {out_video.name})")
                 else:
-                    self.item_status.emit(row, f"Listo ({srt_path.name})")
+                    self.item_status.emit(row, "Listo")
                 ok_count += 1
             except Exception as exc:
                 msg = str(exc)
@@ -121,6 +157,12 @@ class BatchEmbeddedWorker(QThread):
                 else:
                     self.item_status.emit(row, f"Error: {msg[:80]}")
                     err_count += 1
+            finally:
+                if tmp_srt and tmp_srt.exists():
+                    try:
+                        tmp_srt.unlink()
+                    except OSError:
+                        pass
 
             self.overall_progress.emit(int(((row + 1) / total) * 100), f"Procesados {row + 1}/{total}")
 
@@ -137,6 +179,7 @@ class BatchEmbeddedDialog(QDialog):
         self.setAcceptDrops(True)
 
         self._items: List[tuple[Path, Optional[EmbeddedSubtitleTrack]]] = []
+        self._srt_output_dir: Optional[Path] = None
         self._worker: Optional[BatchEmbeddedWorker] = None
 
         layout = QVBoxLayout(self)
@@ -148,8 +191,8 @@ class BatchEmbeddedDialog(QDialog):
         layout.addWidget(hdr)
 
         sub = QLabel(
-            "Babelito Studio detecta la pista de subtítulos integrada de cada video, "
-            "genera su .es.srt y opcionalmente la suma dentro del video sin perder calidad."
+            "Babelito Studio detecta la pista de subtítulos integrada de cada video. "
+            "Elegí si querés generar archivos .es.srt aparte, sumarlos dentro del video, o ambos."
         )
         sub.setWordWrap(True)
         sub.setStyleSheet("color: #9AA1AE; font-size: 12px;")
@@ -184,7 +227,31 @@ class BatchEmbeddedDialog(QDialog):
 
         # Opciones de salida
         opts_row = QVBoxLayout()
-        opts_row.setSpacing(4)
+        opts_row.setSpacing(6)
+
+        self._save_srt_chk = QCheckBox(
+            "Generar archivo .es.srt aparte (para usar en VLC o cualquier reproductor)"
+        )
+        self._save_srt_chk.setChecked(True)
+        self._save_srt_chk.toggled.connect(self._on_srt_toggled)
+        opts_row.addWidget(self._save_srt_chk)
+
+        srt_dir_row = QHBoxLayout()
+        srt_dir_row.setContentsMargins(24, 0, 0, 0)
+        self._srt_dir_lbl = QLabel("Carpeta de los .es.srt: junto a cada video")
+        self._srt_dir_lbl.setStyleSheet("color: #9AA1AE; font-size: 12px;")
+        srt_dir_row.addWidget(self._srt_dir_lbl, stretch=1)
+
+        self._btn_srt_dir = QPushButton("Elegir carpeta...")
+        self._btn_srt_dir.clicked.connect(self._choose_srt_dir)
+        srt_dir_row.addWidget(self._btn_srt_dir)
+
+        self._btn_srt_reset = QPushButton("Restablecer")
+        self._btn_srt_reset.setVisible(False)
+        self._btn_srt_reset.clicked.connect(self._reset_srt_dir)
+        srt_dir_row.addWidget(self._btn_srt_reset)
+        opts_row.addLayout(srt_dir_row)
+
         self._mux_chk = QCheckBox(
             "Sumar el subtítulo traducido como pista interna del video (copia directa sin pérdida de calidad)"
         )
@@ -231,6 +298,27 @@ class BatchEmbeddedDialog(QDialog):
 
         if initial_files:
             self.add_files(initial_files)
+
+    def _on_srt_toggled(self, checked: bool) -> None:
+        self._btn_srt_dir.setEnabled(checked)
+        self._btn_srt_reset.setEnabled(checked)
+        self._srt_dir_lbl.setEnabled(checked)
+
+    def _choose_srt_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Elegir carpeta para guardar los archivos .es.srt",
+            str(self._srt_output_dir or Path.home()),
+        )
+        if chosen:
+            self._srt_output_dir = Path(chosen)
+            self._srt_dir_lbl.setText(f"Carpeta de los .es.srt: {self._srt_output_dir}")
+            self._btn_srt_reset.setVisible(True)
+
+    def _reset_srt_dir(self) -> None:
+        self._srt_output_dir = None
+        self._srt_dir_lbl.setText("Carpeta de los .es.srt: junto a cada video")
+        self._btn_srt_reset.setVisible(False)
 
     def _on_mux_toggled(self, checked: bool) -> None:
         self._replace_chk.setEnabled(checked)
@@ -300,6 +388,13 @@ class BatchEmbeddedDialog(QDialog):
     def _start_batch(self) -> None:
         if not self._items or self._worker is not None:
             return
+        if not self._save_srt_chk.isChecked() and not self._mux_chk.isChecked():
+            QMessageBox.information(
+                self,
+                "Seleccionar salida",
+                "Marcá al menos una opción:\n• Generar archivo .es.srt aparte\n• Sumar el subtítulo dentro del video",
+            )
+            return
 
         self._btn_add.setEnabled(False)
         self._btn_clear.setEnabled(False)
@@ -311,6 +406,8 @@ class BatchEmbeddedDialog(QDialog):
 
         self._worker = BatchEmbeddedWorker(
             items=list(self._items),
+            save_srt_separate=self._save_srt_chk.isChecked(),
+            srt_output_dir=self._srt_output_dir,
             mux_into_video=self._mux_chk.isChecked(),
             replace_original=self._replace_chk.isChecked(),
             parent=self,
