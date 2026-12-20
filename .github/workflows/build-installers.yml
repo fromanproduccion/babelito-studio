@@ -40,9 +40,15 @@ jobs:
       - name: Run tests
         run: pytest
 
+      - name: Smoke test GUI startup (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "from PySide6.QtWidgets import QApplication; from babelito_studio.ui.main_window import MainWindow; app = QApplication([]); w = MainWindow(); w.close(); print('SMOKE_TEST_OK')"
+
       - name: Build macOS .app, .pkg & .dmg (${{ matrix.arch }})
         env:
-          APP_VERSION: "1.1.0"
+          APP_VERSION: "1.1.1"
         run: |
           chmod +x packaging/macos/*.sh packaging/macos/postinstall
           ./packaging/macos/build_macos.sh
@@ -74,6 +80,12 @@ jobs:
 
       - name: Run tests
         run: pytest
+
+      - name: Smoke test GUI startup (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "from PySide6.QtWidgets import QApplication; from babelito_studio.ui.main_window import MainWindow; app = QApplication([]); w = MainWindow(); w.close(); print('SMOKE_TEST_OK')"
 
       - name: Build Babelito Studio.exe
         run: |
@@ -121,7 +133,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.0' }}
-          name: Babelito Studio ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.0' }} (Traducción ES reparada + VLC en vivo)
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.1' }}
+          name: Babelito Studio ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.1' }} (Fix arranque macOS + Traducción ES + VLC en vivo)
           generate_release_notes: true
           files: release_assets/*

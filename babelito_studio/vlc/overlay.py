@@ -101,7 +101,6 @@ class YoutubeSubtitleOverlay(QWidget):
         self._sub_es = QLabel("Abrí un video en VLC → Ver → Babelito Studio → Iniciar")
         self._sub_es.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._sub_es.setWordWrap(True)
-        self._apply_font()
         pill_layout.addWidget(self._sub_es)
 
         self._sub_orig = QLabel("")
@@ -109,6 +108,8 @@ class YoutubeSubtitleOverlay(QWidget):
         self._sub_orig.setWordWrap(True)
         self._sub_orig.setVisible(False)
         pill_layout.addWidget(self._sub_orig)
+
+        self._apply_font()
 
         root.addWidget(self._pill, alignment=Qt.AlignmentFlag.AlignCenter)
 
