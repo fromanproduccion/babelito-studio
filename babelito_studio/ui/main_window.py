@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -165,8 +165,14 @@ class MainWindow(QMainWindow):
         self._current_media: Optional[Path] = None
         self._embedded_tracks: List[EmbeddedSubtitleTrack] = []
         self._segments: List[SubtitleSegment] = []
+        self._pending_rows: List[SubtitleSegment] = []
         self._updating_table = False
         self._last_saved_srt: Optional[Path] = None
+
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(120)
+        self._flush_timer.timeout.connect(self._flush_pending_rows)
 
         # Complemento VLC en tiempo real (estilo YouTube)
         self._vlc_engine = RealtimeVlcEngine()
@@ -550,6 +556,7 @@ class MainWindow(QMainWindow):
             return
 
         self._segments.clear()
+        self._pending_rows.clear()
         self._table.setRowCount(0)
         self._stack.setCurrentIndex(1)
         self._count_badge.setText("0 líneas")
@@ -583,6 +590,7 @@ class MainWindow(QMainWindow):
             return
 
         self._segments.clear()
+        self._pending_rows.clear()
         self._table.setRowCount(0)
         self._stack.setCurrentIndex(1)
         self._count_badge.setText("0 líneas")
@@ -625,38 +633,49 @@ class MainWindow(QMainWindow):
 
     def _on_segment_ready(self, seg: SubtitleSegment) -> None:
         self._segments.append(seg)
-        self._append_table_row(seg)
-        self._count_badge.setText(f"{len(self._segments)} líneas")
-        if seg.language and seg.language != "auto":
-            label = SUPPORTED_LANGUAGES.get(seg.language, seg.language.upper())
-            self._lang_badge.setText(f"Detectado: {label}")
-            self._lang_badge.setVisible(True)
-        self._table.scrollToBottom()
+        self._pending_rows.append(seg)
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
 
-    def _append_table_row(self, seg: SubtitleSegment) -> None:
+    def _flush_pending_rows(self) -> None:
+        if not self._pending_rows:
+            return
+        batch = self._pending_rows
+        self._pending_rows = []
+
         self._updating_table = True
+        self._table.setUpdatesEnabled(False)
         try:
-            row = self._table.rowCount()
-            self._table.insertRow(row)
+            start_row = self._table.rowCount()
+            self._table.setRowCount(start_row + len(batch))
+            for offset, seg in enumerate(batch):
+                row = start_row + offset
+                seg_idx = seg.index - 1
 
-            time_item = QTableWidgetItem(
-                f"{format_short_time(seg.start)} → {format_short_time(seg.end)}"
-            )
-            time_item.setFlags(time_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            time_item.setData(Qt.ItemDataRole.UserRole, seg.index - 1)
-            self._table.setItem(row, 0, time_item)
+                time_item = QTableWidgetItem(
+                    f"{format_short_time(seg.start)} → {format_short_time(seg.end)}"
+                )
+                time_item.setFlags(time_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                time_item.setData(Qt.ItemDataRole.UserRole, seg_idx)
+                self._table.setItem(row, 0, time_item)
 
-            es_item = QTableWidgetItem(seg.text_es)
-            es_item.setData(Qt.ItemDataRole.UserRole, seg.index - 1)
-            self._table.setItem(row, 1, es_item)
+                es_item = QTableWidgetItem(seg.text_es)
+                es_item.setData(Qt.ItemDataRole.UserRole, seg_idx)
+                self._table.setItem(row, 1, es_item)
 
-            orig_item = QTableWidgetItem(seg.text_original)
-            orig_item.setFlags(orig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            orig_item.setData(Qt.ItemDataRole.UserRole, seg.index - 1)
-            self._table.setItem(row, 2, orig_item)
+                orig_item = QTableWidgetItem(seg.text_original)
+                orig_item.setFlags(orig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                orig_item.setData(Qt.ItemDataRole.UserRole, seg_idx)
+                self._table.setItem(row, 2, orig_item)
 
-            self._table.resizeRowToContents(row)
+            last = batch[-1]
+            self._count_badge.setText(f"{len(self._segments)} líneas")
+            if last.language and last.language != "auto":
+                label = SUPPORTED_LANGUAGES.get(last.language, last.language.upper())
+                self._lang_badge.setText(f"Detectado: {label}")
+                self._lang_badge.setVisible(True)
         finally:
+            self._table.setUpdatesEnabled(True)
             self._updating_table = False
 
     def _on_table_item_edited(self, item: QTableWidgetItem) -> None:
@@ -667,6 +686,9 @@ class MainWindow(QMainWindow):
             self._segments[seg_idx].text_es = item.text().strip()
 
     def _on_job_finished(self, result: JobResult) -> None:
+        self._flush_timer.stop()
+        self._flush_pending_rows()
+        self._table.resizeRowsToContents()
         self._reset_controls_after_job()
         self._last_saved_srt = result.saved_srt_path
         has_segs = len(self._segments) > 0
@@ -677,6 +699,8 @@ class MainWindow(QMainWindow):
             self._status_lbl.setText(f"Listo — {len(self._segments)} subtítulos generados.")
 
     def _on_job_failed(self, error_msg: str) -> None:
+        self._flush_timer.stop()
+        self._flush_pending_rows()
         self._reset_controls_after_job()
         has_segs = len(self._segments) > 0
         self._set_export_enabled(has_segs)

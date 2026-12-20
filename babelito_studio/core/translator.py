@@ -42,9 +42,9 @@ class SpanishTranslator:
         target: str = "es",
         cache_size: int = 8192,
         max_retries: int = 1,
-        max_workers: int = 2,
-        batch_char_limit: int = 1400,
-        batch_max_items: int = 20,
+        max_workers: int = 3,
+        batch_char_limit: int = 2200,
+        batch_max_items: int = 35,
         backend_fn: Optional[Callable[[str, str, str], str]] = None,
     ) -> None:
         self.target = target
