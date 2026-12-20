@@ -230,10 +230,16 @@ def extract_embedded_subtitles(
             base_start = float(packet.pts * time_base) if packet.pts is not None else 0.0
             pkt_dur = float(packet.duration * time_base) if packet.duration is not None else 0.0
 
-            for sub_set in sub_sets:
+            set_rel_start = float(getattr(sub_sets, "start_display_time", 0) or 0) / 1000.0
+            set_rel_end = float(getattr(sub_sets, "end_display_time", 0) or 0) / 1000.0
+
+            for sub_item in sub_sets:
                 # Start/end display time en PyAV están en milisegundos relativos al paquete
-                rel_start = float(getattr(sub_set, "start_display_time", 0) or 0) / 1000.0
-                rel_end = float(getattr(sub_set, "end_display_time", 0) or 0) / 1000.0
+                rel_start = float(getattr(sub_item, "start_display_time", 0) or 0) / 1000.0
+                rel_end = float(getattr(sub_item, "end_display_time", 0) or 0) / 1000.0
+                if rel_end <= rel_start and set_rel_end > set_rel_start:
+                    rel_start, rel_end = set_rel_start, set_rel_end
+
                 start_sec = max(0.0, base_start + rel_start)
                 if rel_end > rel_start:
                     end_sec = base_start + rel_end
@@ -242,20 +248,40 @@ def extract_embedded_subtitles(
                 else:
                     end_sec = start_sec + 2.5
 
-                texts: list[str] = []
-                for rect in sub_set:
-                    rect_type = getattr(rect, "type", b"")
-                    if isinstance(rect_type, bytes):
-                        rect_type = rect_type.decode("ascii", errors="ignore")
+                # En PyAV 18+, packet.decode() suele devolver directamente AssSubtitle/TextSubtitle (no iterables)
+                if (
+                    hasattr(sub_item, "__iter__")
+                    and not isinstance(sub_item, (bytes, bytearray, str))
+                    and not hasattr(sub_item, "dialogue")
+                    and not hasattr(sub_item, "ass")
+                    and not hasattr(sub_item, "text")
+                ):
+                    rects = list(sub_item)
+                else:
+                    rects = [sub_item]
 
+                texts: list[str] = []
+                for rect in rects:
                     raw_text = ""
                     if hasattr(rect, "text") and rect.text:
-                        raw_text = rect.text.decode("utf-8", errors="replace") if isinstance(rect.text, bytes) else str(rect.text)
+                        raw_text = (
+                            rect.text.decode("utf-8", errors="replace")
+                            if isinstance(rect.text, (bytes, bytearray))
+                            else str(rect.text)
+                        )
                     elif hasattr(rect, "dialogue") and rect.dialogue:
-                        raw_line = rect.dialogue.decode("utf-8", errors="replace") if isinstance(rect.dialogue, bytes) else str(rect.dialogue)
+                        raw_line = (
+                            rect.dialogue.decode("utf-8", errors="replace")
+                            if isinstance(rect.dialogue, (bytes, bytearray))
+                            else str(rect.dialogue)
+                        )
                         raw_text = _extract_ass_dialogue_text(raw_line)
                     elif hasattr(rect, "ass") and rect.ass:
-                        raw_line = rect.ass.decode("utf-8", errors="replace") if isinstance(rect.ass, bytes) else str(rect.ass)
+                        raw_line = (
+                            rect.ass.decode("utf-8", errors="replace")
+                            if isinstance(rect.ass, (bytes, bytearray))
+                            else str(rect.ass)
+                        )
                         raw_text = _extract_ass_dialogue_text(raw_line)
 
                     cleaned = clean_subtitle_text(raw_text)

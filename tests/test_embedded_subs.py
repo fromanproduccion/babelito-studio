@@ -72,3 +72,58 @@ def test_translate_embedded_track_saves_srt(tmp_path: Path):
     assert res.saved_srt_path is not None and res.saved_srt_path.exists()
     content = res.saved_srt_path.read_text(encoding="utf-8")
     assert "Hola" in content and "Adiós" in content
+
+
+def test_extract_embedded_subtitles_handles_non_iterable_ass_subtitle(tmp_path: Path):
+    import sys
+    import types
+    from babelito_studio.core.embedded_subs import extract_embedded_subtitles
+
+    class FakeAssSubtitle:
+        # Deliberadamente NO iterable, igual que av.subtitles.subtitle.AssSubtitle en PyAV 18+
+        dialogue = b"1,0,Default,,0,0,0,,{\\i1}Hello, world!"
+        start_display_time = 0
+        end_display_time = 2000
+
+    class FakePacket:
+        size = 42
+        pts = 1000
+        duration = 2000
+
+        def decode(self):
+            return [FakeAssSubtitle()]
+
+    class FakeCodecContext:
+        name = "ass"
+
+    class FakeStream:
+        index = 2
+        time_base = 0.001
+        codec_context = FakeCodecContext()
+
+    class FakeContainer:
+        class Streams:
+            subtitles = [FakeStream()]
+
+        streams = Streams()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def demux(self, stream):
+            return [FakePacket()]
+
+    fake_av = types.SimpleNamespace(open=lambda *a, **kw: FakeContainer())
+    media = tmp_path / "video.mkv"
+    media.write_bytes(b"")
+
+    with patch.dict(sys.modules, {"av": fake_av}):
+        segs = extract_embedded_subtitles(media, stream_index=2, language_hint="en")
+
+    assert len(segs) == 1
+    assert segs[0].text_original == "Hello, world!"
+    assert segs[0].start == 1.0
+    assert segs[0].end == 3.0

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
-VERSION="${APP_VERSION:-1.3.0}"
+VERSION="${APP_VERSION:-1.3.1}"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
     ARCH_LABEL="arm64"
