@@ -1,10 +1,9 @@
-"""Traductor rápido al español con lotes (batching), paralelismo HTTP, SSL certifi y caché LRU."""
+"""Traductor rápido al español con lotes POST, separador seguro por línea y caché LRU."""
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import ssl
 import threading
 import time
@@ -18,11 +17,6 @@ from babelito_studio.core.models import TRANSLATOR_LANG_MAP
 
 logger = logging.getLogger(__name__)
 
-_BATCH_SEP = "\n[[[7719]]]\n"
-_BATCH_SEP_RE = re.compile(r"\s*\[\[\[\s*7719\s*\]\]\]\s*")
-_NEWLINE_TOKEN = " [[[7720]]] "
-_NEWLINE_TOKEN_RE = re.compile(r"\s*\[\[\[\s*7720\s*\]\]\]\s*")
-
 
 def build_ssl_context() -> ssl.SSLContext:
     """Crea un contexto SSL confiable usando certifi (evita errores en macOS PyInstaller)."""
@@ -35,10 +29,10 @@ def build_ssl_context() -> ssl.SSLContext:
 
 
 class SpanishTranslator:
-    """Traduce texto al español sin API keys usando lotes paralelos y múltiples backends.
+    """Traduce texto al español sin API keys usando lotes POST limpios y respaldo automático.
 
     Orden de prioridad:
-      1. Google Translate GTX JSON API (ultrarrápido, soporta lotes de ~3500 caracteres)
+      1. Google Translate GTX JSON API (POST sin límite de URL, preserva saltos de línea \\n)
       2. MyMemory Free Translation API (respaldo confiable)
       3. deep-translator GoogleTranslator (respaldo terciario)
     """
@@ -47,10 +41,10 @@ class SpanishTranslator:
         self,
         target: str = "es",
         cache_size: int = 8192,
-        max_retries: int = 2,
-        max_workers: int = 4,
-        batch_char_limit: int = 3200,
-        batch_max_items: int = 40,
+        max_retries: int = 1,
+        max_workers: int = 2,
+        batch_char_limit: int = 1400,
+        batch_max_items: int = 20,
         backend_fn: Optional[Callable[[str, str, str], str]] = None,
     ) -> None:
         self.target = target
@@ -80,19 +74,22 @@ class SpanishTranslator:
         return TRANSLATOR_LANG_MAP.get(cleaned, cleaned or "auto")
 
     def _google_gtx_translate(self, text: str, source: str, target: str) -> str:
+        # POST evita errores HTTP 414 / truncamiento en lotes grandes y conserva saltos \n
         url = (
             "https://translate.googleapis.com/translate_a/single?"
-            + urllib.parse.urlencode(
-                {"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text}
-            )
+            + urllib.parse.urlencode({"client": "gtx", "sl": source, "tl": target, "dt": "t"})
         )
+        body = urllib.parse.urlencode({"q": text}).encode("utf-8")
         req = urllib.request.Request(
             url,
+            data=body,
+            method="POST",
             headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "User-Agent": (
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                )
+                ),
             },
         )
         with urllib.request.urlopen(req, timeout=10.0, context=self._ssl_ctx) as resp:
@@ -105,11 +102,13 @@ class SpanishTranslator:
 
     def _mymemory_translate(self, text: str, source: str, target: str) -> str:
         src = "en" if source == "auto" else source
+        if len(text) > 480:
+            raise RuntimeError("Texto demasiado largo para MyMemory")
         url = (
             "https://api.mymemory.translated.net/get?"
             + urllib.parse.urlencode({"q": text, "langpair": f"{src}|{target}"})
         )
-        req = urllib.request.Request(url, headers={"User-Agent": "BabelitoStudio/2.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "BabelitoStudio/2.0.1"})
         with urllib.request.urlopen(req, timeout=8.0, context=self._ssl_ctx) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if int(payload.get("responseStatus", 0)) != 200:
@@ -133,8 +132,8 @@ class SpanishTranslator:
         errors: list[str] = []
         for fn in (
             self._google_gtx_translate,
-            self._mymemory_translate,
             self._deep_google_translate,
+            self._mymemory_translate,
         ):
             try:
                 out = fn(text, source, target)
@@ -192,7 +191,7 @@ class SpanishTranslator:
                     exc,
                 )
                 if attempt < self.max_retries:
-                    time.sleep(0.3 * (attempt + 1))
+                    time.sleep(0.25)
 
         err_text = str(last_err) if last_err else "Error desconocido de traducción"
         with self._lock:
@@ -202,21 +201,25 @@ class SpanishTranslator:
         return cleaned
 
     def _translate_chunk_batched(self, chunk: List[str], src: str) -> List[str]:
-        """Traduce un lote de líneas en una sola petición HTTP y cae a paralelo si difiere el conteo."""
+        """Traduce un lote de líneas usando saltos '\\n' planos (preservados fielmente por Google GTX).
+
+        Si alguna vez el conteo de líneas no coincide, divide el lote a la mitad en lugar de
+        saturar el servidor con decenas de peticiones individuales en paralelo.
+        """
         if len(chunk) == 1:
             return [self.translate(chunk[0], source_lang=src)]
 
-        encoded_items = [item.replace("\n", _NEWLINE_TOKEN) for item in chunk]
-        joined = _BATCH_SEP.join(encoded_items)
+        # Aplanar saltos internos dentro de cada subtítulo a un espacio para que cada línea sea 1 cue exacto
+        single_line_items = [" ".join(item.splitlines()).strip() for item in chunk]
+        joined = "\n".join(single_line_items)
 
         try:
-            raw_out = self._backend_fn(joined, src, self.target)
-            parts = _BATCH_SEP_RE.split((raw_out or "").strip())
-            if len(parts) == len(chunk):
+            raw_out = (self._backend_fn(joined, src, self.target) or "").strip()
+            parts = [line.strip() for line in raw_out.splitlines()]
+            if len(parts) == len(chunk) and all(parts):
                 results: List[str] = []
-                for orig, part in zip(chunk, parts):
-                    restored = _NEWLINE_TOKEN_RE.sub("\n", part).strip()
-                    final = restored or orig
+                for orig, es_line in zip(chunk, parts):
+                    final = es_line or orig
                     self._store_cache((src, orig), final)
                     results.append(final)
                 with self._lock:
@@ -224,16 +227,18 @@ class SpanishTranslator:
                     self.last_error = None
                 return results
             logger.debug(
-                "Lote con conteo distinto (%d != %d); cayendo a traducción paralela individual.",
+                "Lote con conteo distinto (%d != %d); dividiendo el lote.",
                 len(parts),
                 len(chunk),
             )
         except Exception as exc:
-            logger.debug("Fallo en lote de traducción (%s); cayendo a paralelo.", exc)
+            logger.debug("Fallo en lote de traducción (%s); dividiendo.", exc)
 
-        # Fallback seguro: traduce en paralelo cada línea del lote preservando el orden exacto
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(chunk))) as pool:
-            return list(pool.map(lambda s: self.translate(s, source_lang=src), chunk))
+        # División binaria: mucho más rápida y evita disparar HTTP 429
+        mid = len(chunk) // 2
+        left = self._translate_chunk_batched(chunk[:mid], src)
+        right = self._translate_chunk_batched(chunk[mid:], src)
+        return left + right
 
     def translate_batch(
         self,
@@ -242,7 +247,7 @@ class SpanishTranslator:
         on_chunk_done: Optional[Callable[[int, int], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> List[str]:
-        """Traduce muchas líneas hasta 20x-40x más rápido agrupándolas en lotes paralelos."""
+        """Traduce muchas líneas rápido agrupándolas en lotes POST pequeños y deduplicando."""
         if not texts:
             return []
 
@@ -266,27 +271,26 @@ class SpanishTranslator:
                 seen_missing.add(item)
                 unique_missing.append(item)
 
-        # 2. Empaquetar líneas únicas en lotes respetando el límite de caracteres y cantidad
+        # 2. Empaquetar en lotes moderados para evitar límites HTTP 429
         if unique_missing:
             chunks: List[List[str]] = []
             current_chunk: List[str] = []
             current_len = 0
 
             for item in unique_missing:
-                item_len = len(item) + len(_BATCH_SEP)
+                flat_len = len(item) + 1
                 if current_chunk and (
-                    current_len + item_len > self.batch_char_limit
+                    current_len + flat_len > self.batch_char_limit
                     or len(current_chunk) >= self.batch_max_items
                 ):
                     chunks.append(current_chunk)
                     current_chunk = []
                     current_len = 0
                 current_chunk.append(item)
-                current_len += item_len
+                current_len += flat_len
             if current_chunk:
                 chunks.append(current_chunk)
 
-            # 3. Ejecutar lotes en paralelo
             translated_map: dict[str, str] = {}
             completed = 0
             total_chunks = len(chunks)

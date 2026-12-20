@@ -87,21 +87,22 @@ class TranscriptionEngine:
             device=dev,
             compute_type=comp,
             cpu_threads=cpu_threads if dev == "cpu" else 0,
-            num_workers=2 if dev == "cpu" else 1,
+            num_workers=1,
         )
         self._device = dev
         self._loaded_model_size = model_size
         self._batched_pipeline = None
 
-        # Usar BatchedInferencePipeline de faster-whisper >= 1.1 para 2x-4x más velocidad sin perder calidad
-        try:
-            from faster_whisper import BatchedInferencePipeline
+        # BatchedInferencePipeline acelera mucho en GPU CUDA; en CPU puede ser más lento y usar más RAM
+        if dev == "cuda":
+            try:
+                from faster_whisper import BatchedInferencePipeline
 
-            self._batched_pipeline = BatchedInferencePipeline(model=self._model)
-            logger.info("BatchedInferencePipeline habilitado (%s).", dev)
-        except Exception as exc:
-            logger.debug("BatchedInferencePipeline no disponible, usando modo estándar rápido: %s", exc)
-            self._batched_pipeline = None
+                self._batched_pipeline = BatchedInferencePipeline(model=self._model)
+                logger.info("BatchedInferencePipeline habilitado en CUDA.")
+            except Exception as exc:
+                logger.debug("BatchedInferencePipeline no disponible: %s", exc)
+                self._batched_pipeline = None
 
     def _run_whisper(self, audio, lang_arg: Optional[str]):
         vad_params = {

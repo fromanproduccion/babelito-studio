@@ -39,15 +39,14 @@ def test_translator_records_failure_and_falls_back():
     assert "network down" in (t.last_error or "")
 
 
-def test_translate_batch_deduplicates_and_preserves_multiline():
+def test_translate_batch_deduplicates_and_flattens_multiline():
     calls = []
 
     def fake_batch_backend(text, src, tgt):
         calls.append(text)
         return (
             text.replace("Hello", "Hola")
-            .replace("Line one", "Línea uno")
-            .replace("Line two", "Línea dos")
+            .replace("Line one Line two", "Línea uno Línea dos")
             .replace("Goodbye", "Adiós")
         )
 
@@ -55,22 +54,21 @@ def test_translate_batch_deduplicates_and_preserves_multiline():
     inputs = ["Hello", "Line one\nLine two", "Hello", "Goodbye"]
     out = t.translate_batch(inputs, source_lang="en")
 
-    assert out == ["Hola", "Línea uno\nLínea dos", "Hola", "Adiós"]
-    # Todo el lote debe resolverse en UNA sola petición HTTP
+    assert out == ["Hola", "Línea uno Línea dos", "Hola", "Adiós"]
     assert len(calls) == 1
 
 
-def test_translate_batch_falls_back_on_count_mismatch():
+def test_translate_batch_binary_splits_on_count_mismatch():
     calls = []
 
     def flaky_backend(text, src, tgt):
         calls.append(text)
-        if "7719" in text:
-            # Simula un backend que rompe el separador
+        if "\n" in text:
+            # Simula un backend que devuelve menos líneas de las enviadas
             return "respuesta única rota"
         return {"One": "Uno", "Two": "Dos"}[text]
 
     t = SpanishTranslator(backend_fn=flaky_backend)
     out = t.translate_batch(["One", "Two"], source_lang="en")
     assert out == ["Uno", "Dos"]
-    assert len(calls) == 3  # 1 lote fallido + 2 individuales paralelos
+    assert len(calls) == 3  # 1 lote fallido + 2 individuales por división binaria
