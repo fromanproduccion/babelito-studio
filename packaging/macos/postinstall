@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Quita el atributo de cuarentena para apps sin notarizar de Apple
+if [ -d "/Applications/Babelito Studio.app" ]; then
+    xattr -dr com.apple.quarantine "/Applications/Babelito Studio.app" 2>/dev/null || true
+fi
+
+exit 0
