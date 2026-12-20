@@ -32,6 +32,10 @@ from PySide6.QtWidgets import (
 )
 
 from babelito_studio import __app_name__, __version__
+from babelito_studio.core.embedded_subs import (
+    EmbeddedSubtitleTrack,
+    probe_embedded_subtitles,
+)
 from babelito_studio.core.engine import TranscriptionEngine
 from babelito_studio.core.exporters import (
     default_srt_path,
@@ -50,7 +54,7 @@ from babelito_studio.core.models import (
     TranscriptionOptions,
     WHISPER_MODELS,
 )
-from babelito_studio.ui.worker import TranscriptionWorker
+from babelito_studio.ui.worker import EmbeddedSubtitleWorker, TranscriptionWorker
 from babelito_studio.vlc.installer import install_vlc_extension
 from babelito_studio.vlc.overlay import YoutubeSubtitleOverlay
 from babelito_studio.vlc.realtime import RealtimeVlcEngine
@@ -141,8 +145,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._engine = TranscriptionEngine()
-        self._worker: Optional[TranscriptionWorker] = None
+        self._worker: Optional[TranscriptionWorker | EmbeddedSubtitleWorker] = None
         self._current_media: Optional[Path] = None
+        self._embedded_tracks: List[EmbeddedSubtitleTrack] = []
         self._segments: List[SubtitleSegment] = []
         self._updating_table = False
         self._last_saved_srt: Optional[Path] = None
@@ -206,6 +211,34 @@ class MainWindow(QMainWindow):
         fc_layout.addWidget(open_side_btn)
 
         side_layout.addWidget(self._file_card)
+
+        # Card de subtítulos integrados (se muestra solo si el video trae pistas)
+        self._embedded_card = QFrame()
+        self._embedded_card.setObjectName("Card")
+        self._embedded_card.setVisible(False)
+        ec_layout = QVBoxLayout(self._embedded_card)
+        ec_layout.setContentsMargins(12, 10, 12, 10)
+        ec_layout.setSpacing(6)
+
+        emb_title_row = QHBoxLayout()
+        emb_hdr = QLabel("Subtítulos integrados")
+        emb_hdr.setObjectName("SectionLabel")
+        emb_title_row.addWidget(emb_hdr)
+        emb_title_row.addStretch(1)
+        self._embedded_badge = QLabel("0")
+        self._embedded_badge.setObjectName("BadgeLabel")
+        emb_title_row.addWidget(self._embedded_badge)
+        ec_layout.addLayout(emb_title_row)
+
+        self._embedded_combo = QComboBox()
+        ec_layout.addWidget(self._embedded_combo)
+
+        self._translate_embedded_btn = QPushButton("Traducir pista → Español")
+        self._translate_embedded_btn.setObjectName("PrimaryButton")
+        self._translate_embedded_btn.clicked.connect(self._start_embedded_translation)
+        ec_layout.addWidget(self._translate_embedded_btn)
+
+        side_layout.addWidget(self._embedded_card)
 
         # Idioma origen
         lang_hdr = QLabel("Idioma del video")
@@ -428,6 +461,20 @@ class MainWindow(QMainWindow):
         except Exception:
             self._file_meta_lbl.setText(path.suffix.upper().lstrip("."))
 
+        # Detectar subtítulos integrados en el video (extracción directa y rápida)
+        self._embedded_tracks = probe_embedded_subtitles(path)
+        text_tracks = [t for t in self._embedded_tracks if t.is_text]
+        self._embedded_combo.clear()
+        if text_tracks:
+            for track in text_tracks:
+                self._embedded_combo.addItem(track.display_label, track)
+            count = len(text_tracks)
+            self._embedded_badge.setText(f"{count} pista{'s' if count != 1 else ''}")
+            self._embedded_card.setVisible(True)
+            self._translate_embedded_btn.setEnabled(True)
+        else:
+            self._embedded_card.setVisible(False)
+
         self._segments.clear()
         self._table.setRowCount(0)
         self._count_badge.setText("0 líneas")
@@ -435,7 +482,48 @@ class MainWindow(QMainWindow):
         self._set_export_enabled(False)
         self._start_btn.setEnabled(True)
         self._btn_open_folder.setEnabled(True)
-        self._status_lbl.setText("Archivo cargado. Pulsá 'Generar subtítulos'.")
+        if text_tracks:
+            self._status_lbl.setText(
+                f"Se detectaron {len(text_tracks)} pista(s) de subtítulos integradas. "
+                "Podés traducirlas directo al español o usar Whisper."
+            )
+        else:
+            self._status_lbl.setText("Archivo cargado. Pulsá 'Generar subtítulos'.")
+
+    def _start_embedded_translation(self) -> None:
+        if not self._current_media or self._worker is not None:
+            return
+        track: Optional[EmbeddedSubtitleTrack] = self._embedded_combo.currentData()
+        if track is None:
+            return
+
+        self._segments.clear()
+        self._table.setRowCount(0)
+        self._stack.setCurrentIndex(1)
+        self._count_badge.setText("0 líneas")
+        self._lang_badge.setVisible(False)
+        self._set_export_enabled(False)
+
+        self._start_btn.setEnabled(False)
+        self._start_btn.setVisible(False)
+        self._translate_embedded_btn.setEnabled(False)
+        self._cancel_btn.setVisible(True)
+        self._progress.setValue(0)
+        self._progress.setVisible(True)
+        self._status_lbl.setText("Extrayendo subtítulos integrados...")
+
+        self._worker = EmbeddedSubtitleWorker(
+            media_path=self._current_media,
+            track=track,
+            save_srt_alongside=self._autosave_chk.isChecked(),
+            bilingual_export=self._bilingual_chk.isChecked(),
+            parent=self,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.segment_ready.connect(self._on_segment_ready)
+        self._worker.finished_job.connect(self._on_job_finished)
+        self._worker.failed_job.connect(self._on_job_failed)
+        self._worker.start()
 
     def _start_transcription(self) -> None:
         if not self._current_media or self._worker is not None:
@@ -459,6 +547,7 @@ class MainWindow(QMainWindow):
 
         self._start_btn.setEnabled(False)
         self._start_btn.setVisible(False)
+        self._translate_embedded_btn.setEnabled(False)
         self._cancel_btn.setVisible(True)
         self._progress.setValue(0)
         self._progress.setVisible(True)
@@ -548,6 +637,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(True)
         self._start_btn.setVisible(True)
         self._start_btn.setEnabled(self._current_media is not None)
+        self._translate_embedded_btn.setEnabled(self._embedded_combo.count() > 0)
 
     def _set_export_enabled(self, enabled: bool) -> None:
         self._btn_export_srt.setEnabled(enabled)
